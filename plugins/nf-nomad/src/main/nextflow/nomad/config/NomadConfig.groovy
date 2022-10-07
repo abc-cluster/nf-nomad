@@ -30,12 +30,16 @@ import nextflow.Session
 class NomadConfig {
 
     private NomadJobOpts jobOpts
+    private NomadClientOpts clientOpts
 
     NomadConfig(Map nomad) {
-        this.jobOpts = new NomadJobOpts((Map) nomad.client ?: Collections.emptyMap())
+        this.jobOpts = new NomadJobOpts((Map) nomad.job ?: Collections.emptyMap())
+        this.clientOpts = new NomadClientOpts((Map) nomad.client ?: Collections.emptyMap())
     }
 
-    NomadJobOpts client() { jobOpts }
+    NomadJobOpts job() { jobOpts }
+
+    NomadClientOpts client() { clientOpts }
 
     static NomadConfig getConfig(Session session) {
         if (!session)

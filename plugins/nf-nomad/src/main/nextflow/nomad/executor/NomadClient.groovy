@@ -31,11 +31,11 @@ import nextflow.nomad.config.NomadClientOpts
 class NomadClient {
     NomadClient() {
         Configuration.getDefaultApiClient()
-                .setBasePath(NomadClientOpts.DEFAULT_BASE_PATH)
+                .setBasePath(NomadClientOpts.DEFAULT_SERVER_BASE_PATH)
     }
 
     NomadClient(NomadClientOpts clientOpts) {
         Configuration.getDefaultApiClient()
-                .setBasePath(clientOpts.basePath)
+                .setBasePath(clientOpts.serverBasePath)
     }
 }

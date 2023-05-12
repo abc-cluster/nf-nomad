@@ -33,13 +33,13 @@ class NomadConfigTest extends Specification {
         def session = Mock(Session) {
             getConfig() >> [nomad:
                                     [client:
-                                             [serverBasePath : SERVER_URL]]]
+                                             [address : "http://127.0.0.1:4646"]]]
         }
 
         when:
         def cfg = NomadConfig.getConfig(session)
         then:
-        cfg.client().serverBasePath == SERVER_URL
+        cfg.client().address == "http://127.0.0.1:4646/v1"
     }
 
 }

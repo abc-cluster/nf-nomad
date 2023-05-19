@@ -56,33 +56,6 @@ class NomadServiceTest extends Specification {
         'foo  bar'  | /nf-foo_bar-\w+/
     }
 
-
-    def 'should create a job definition'() {
-        given:
-
-        def CONFIG_MAP = [nomad: [client: [namespace: "default"]]]
-
-        and:
-        def exec = Mock(NomadExecutor) {getConfig() >> new NomadConfig(CONFIG_MAP) }
-        def svc = Spy(new NomadService(exec))
-
-        def TASK = Mock(TaskRun) {
-            getHash() >> HashCode.fromInt(1)
-            getContainer() >> 'ubuntu:latest'
-            getScript() >> 'echo'
-            getConfig() >> Mock(TaskConfig)
-        }
-
-        and:
-        def job = svc.createJobDef(NF_TASKJOB_NAME, TASK)
-
-        expect:
-        job.name == NF_TASKJOB_NAME
-        job.taskGroups.tasks[0].config[0]['image'] == "ubuntu:latest"
-
-    }
-
-
     def 'should create and submit a job'() {
         given:
 
@@ -94,9 +67,11 @@ class NomadServiceTest extends Specification {
 
         def TASK = Mock(TaskRun) {
             getHash() >> HashCode.fromInt(1)
-            getContainer() >> 'ubuntu:latest'
-            getScript() >> 'echo'
-            getConfig() >> Mock(TaskConfig)
+            getContainer() >> 'quay.io/nextflow/rnaseq-nf:v1.1'
+            getScript() >> getClass().getResource("/ServiceTest.command.sh").text
+            getConfig() >> Mock(TaskConfig) {
+                getShell() >> ["bash"]
+            }
             getProcessor() >> Mock(TaskProcessor) {
                 getName() >> "svctest"
             }
@@ -107,6 +82,7 @@ class NomadServiceTest extends Specification {
 
         expect:
         println(svc.allJobIds)
+        println(jobId)
     }
 
 

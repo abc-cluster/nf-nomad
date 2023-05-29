@@ -30,7 +30,6 @@ import nextflow.processor.TaskBean
 class NomadScriptLauncher extends BashWrapperBuilder {
 
     NomadScriptLauncher(TaskBean bean, NomadExecutor executor) {
-        //FIXME: The executor isn't being used so far
         super(bean, new SimpleFileCopyStrategy(bean))
     }
 

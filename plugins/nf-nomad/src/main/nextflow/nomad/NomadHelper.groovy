@@ -24,4 +24,6 @@ package nextflow.nomad
  */
 
 class NomadHelper {
+
+    //NOTE: Implement helpers for task-status
 }

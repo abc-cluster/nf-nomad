@@ -5,9 +5,9 @@ This plugin implements a Nextflow executor for [Hashicorp Nomad](https://www.nom
 
 # Maintainers
 
-Please note that this is a **community contributed** plugin and is a collaboration between 
+Please note that this is a **community contributed** plugin and is a collaboration between
 
-1. Abhinav Sharma (@abhi18av) as part of his PhD work at the Stellenbosch University and Jorge Aguilera (@jagedn) as a contributor from  Evaluacion y desarrollo de negocios, Spain. 
+1. Abhinav Sharma (@abhi18av) as part of his PhD work at the Stellenbosch University and Jorge Aguilera (@jagedn) as a contributor from  Evaluacion y desarrollo de negocios, Spain.
 2. Tomas (@tomiles) and his team from Center For Medical Genetics Ghent, Belgium.
 
 The contribution roles during the development of initial plugin and testing along with the long term commitments have been discussed in [development and infrastructure group](https://github.com/nextflow-io/nf-nomad/issues/2#issue-1703543034).
@@ -114,7 +114,11 @@ process {
 }
 ```
 
-Some important considerations 
+Some important considerations
+- **Two constraint scopes**: `nomad.jobs.constraints = { ... }` sets a global constraint applied to every task; `nomadOptions.constraints: { ... }` (inside a process selector) sets a per-process constraint that is _additive_ to the global one. The two scopes are independent — per-process constraints do not replace the global ones, they append to them.
+- **`nomadOptions.constraints` takes a Closure**: because `nomadOptions` is a Map literal (`= [...]`), the constraints value is always a Closure. The legacy `constraints` process directive (used outside `nomadOptions`) is deprecated and will be removed in the next release — migrate to `nomadOptions.constraints`.
+- **Constraint validation warnings**: the plugin validates constraint blocks before submission and logs a `WARN` for unknown keys, type mismatches, or blocks that produce no usable constraint. The job is still submitted so that misconfigured constraints surface as a Nomad scheduler placement error rather than being silently dropped.
+- **Exit code resolution**: the plugin reads the `.command.exit` file written by the task wrapper first. If that file is absent or empty, it falls back to the exit code reported in Nomad TaskState events. If both sources are unavailable, the task is marked failed with exit code `Integer.MAX_VALUE` to ensure the Nextflow error strategy handles it correctly rather than treating it as a success.
 - If both `nomadOptions.<key>` and a legacy directive are present for the same process, `nomadOptions.<key>` wins for that key.
 - If `nomadOptions.resources.memoryMax` is not set, it defaults to the task `memory` value.
 - Global `nomad.jobs.cpuMode` controls default CPU mapping (`cores` or `cpu`) when process-level `resources.cpu/cores` is not set.
@@ -191,5 +195,5 @@ Follow these steps to package, upload and publish the plugin:
     Once the action is finished a new release is created and all related artifacts attached to it
 
 3. Create a pull request against [nextflow-io/plugins](https://github.com/nextflow-io/plugins/blob/main/plugins.json) to make the plugin accessible to Nextflow.
-    
+
     Use the `json` file created in previous steps

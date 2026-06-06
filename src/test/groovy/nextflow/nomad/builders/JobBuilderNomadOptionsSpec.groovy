@@ -85,6 +85,29 @@ class JobBuilderNomadOptionsSpec extends Specification {
         taskDef.constraints[0].getRtarget() == 'pinned-host'
     }
 
+    void "node.class != gcp-spot directive excludes spot nodes (MAGMA DELLY pinning)"() {
+        // This is the exact per-process directive MAGMA's conf/abc-cluster.config
+        // sets on DELLY_CALL to keep it off preemptible GCP spot nodes:
+        //   nomad = [ constraints: { node { raw('class', '!=', 'gcp-spot') } } ]
+        // The `!=` operator is only expressible via the closure `raw(...)` form,
+        // not the map/`class` shorthand (which hardcodes `=`), so guard it here.
+        given:
+        Closure spotExclusion = { node { raw('class', '!=', 'gcp-spot') } }
+        def task = taskWithConfig([
+                (TaskDirectives.NOMAD_OPTIONS): [constraints: spotExclusion]
+        ])
+        def taskDef = new Task()
+
+        when:
+        JobBuilder.constraints(task, taskDef, Stub(NomadJobOpts))
+
+        then:
+        taskDef.constraints.size() == 1
+        taskDef.constraints[0].getLtarget() == '${node.class}'
+        taskDef.constraints[0].getOperand() == '!='
+        taskDef.constraints[0].getRtarget() == 'gcp-spot'
+    }
+
     void "secrets should prefer nomadOptions secrets list"() {
         given:
         def task = taskWithConfig([

@@ -609,8 +609,17 @@ class NomadService implements Closeable{
     protected Map<String, String> buildIdentityMeta(TaskRun task) {
         Map<String, String> m = new LinkedHashMap<>()
         // Head's own Nomad coordinates — child→head join key in logs.
-        addIfPresent(m, 'nf_head_job_id',   System.getenv('NOMAD_JOB_ID'))
-        addIfPresent(m, 'nf_head_alloc_id', System.getenv('NOMAD_ALLOC_ID'))
+        // job_id/alloc_id are stable identifiers; job_name + namespace are the
+        // human-readable / queryable coordinates needed by downstream rollups
+        // (Kayastha cost/carbon attribution, `nomad job status -meta-filter`,
+        // RO-Crate WorkflowRun.instanceOf, the runs UI). All four are auto-
+        // injected by Nomad in every alloc, so head-as-Nomad-job runs get
+        // them for free; external-runner runs (no NOMAD_*) correctly skip
+        // them via addIfPresent.
+        addIfPresent(m, 'nf_head_job_id',    System.getenv('NOMAD_JOB_ID'))
+        addIfPresent(m, 'nf_head_job_name',  System.getenv('NOMAD_JOB_NAME'))
+        addIfPresent(m, 'nf_head_alloc_id',  System.getenv('NOMAD_ALLOC_ID'))
+        addIfPresent(m, 'nf_head_namespace', System.getenv('NOMAD_NAMESPACE'))
         // Per-task Nextflow signals
         try {
             def sess = task?.processor?.session

@@ -54,6 +54,19 @@ import java.nio.file.Path
 @CompileStatic
 class NomadTaskHandler extends TaskHandler implements FusionAwareTask {
 
+    /**
+     * How long to keep polling for a readable {@code .exitcode} after the
+     * allocation has gone terminal, before giving up and treating the outcome
+     * as unknown. Covers the upload latency of an object-store work dir, where
+     * Nomad reports the allocation terminal before the file is visible.
+     *
+     * <p>Mirrors Nextflow core's {@code exitStatusReadTimeoutMillis} for grid
+     * executors, and shares its default (270s). Only applies when the file is
+     * unreadable, so it never delays a task that completed normally.</p>
+     */
+    @groovy.transform.PackageScope
+    static final long EXIT_FILE_GRACE_MILLIS = 270_000L
+
     private final NomadConfig config
 
     private final NomadService nomadService
@@ -78,6 +91,15 @@ class NomadTaskHandler extends TaskHandler implements FusionAwareTask {
     private final Path errorFile
 
     private final Path exitFile
+
+    /**
+     * When the allocation was FIRST observed in a terminal state while
+     * {@code .exitcode} was still unreadable. Drives the visibility grace
+     * period in {@link #checkIfCompleted} — see {@link #EXIT_FILE_GRACE_MILLIS}.
+     * Zero means "not currently waiting".
+     */
+    private long terminalWithoutExitFileMillis = 0L
+
     private final DistributedWorkdirProvider workdirProvider
     private List<String> preparedSubmitCommand
     private Map<String, String> preparedSubmitEnv
@@ -200,8 +222,46 @@ class NomadTaskHandler extends TaskHandler implements FusionAwareTask {
 
         // if a state exists, include an array of states to determine task status
         if( state?.state && ( ["dead","complete","failed","lost"].contains(state.state))){
+            // Exit-file visibility grace period.
+            //
+            // Nomad reporting the allocation terminal and `.exitcode` being
+            // READABLE are two different events. On an object-store work dir
+            // (Fusion, or any S3-backed workDir) the file is written through a
+            // layer that uploads asynchronously, so the alloc routinely goes
+            // terminal a moment before the object exists. Finalising on the
+            // first terminal poll reads a work dir that is not yet complete —
+            // and, because outputs are propagating on the same path, Nextflow
+            // then reports `Missing output file(s)` against a task whose exit
+            // status is 0.
+            //
+            // Nextflow core solves the identical problem for grid executors
+            // with `exitStatusReadTimeoutMillis` (GridTaskHandler): once the
+            // job is no longer active it waits for the exit file rather than
+            // trusting the scheduler's view immediately. This is that, for
+            // Nomad. Only waits when the file is genuinely unreadable, so a
+            // normally-completing task is not delayed at all.
+            //
+            // Scope, deliberately narrow:
+            //  - NOT the SPI branch below. There the exit status comes from the
+            //    provider's REMOTE marker and the local `.exitcode` is written
+            //    by synchronizeCompletion() itself, so it is legitimately absent
+            //    here and waiting for it would stall every SPI task.
+            //  - NOT an allocation Nomad already flags failed. A failed alloc
+            //    explains the missing file; there is nothing to wait for.
+            final boolean spiHandlesCompletion = isWorkdirProviderActive() && !fusionEnabled()
+            if( !spiHandlesCompletion && !state.failed && !isExitFileReadable() ) {
+                final long now = System.currentTimeMillis()
+                if( !terminalWithoutExitFileMillis ) {
+                    terminalWithoutExitFileMillis = now
+                    log.trace "[NOMAD] task `${task.name}` allocation is terminal but `.exitcode` is not readable yet -- waiting up to ${EXIT_FILE_GRACE_MILLIS}ms"
+                }
+                if( now - terminalWithoutExitFileMillis < EXIT_FILE_GRACE_MILLIS ) {
+                    return false      // keep polling; do not finalize on a partial work dir
+                }
+                log.warn "[NOMAD] task `${task.name}` allocation went terminal but `.exitcode` never became readable within ${EXIT_FILE_GRACE_MILLIS}ms at `${exitFile}`"
+            }
             Integer remoteExit = null
-            if( isWorkdirProviderActive() && !fusionEnabled() ) {
+            if( spiHandlesCompletion ) {
                 try {
                     remoteExit = synchronizeWorkdirCompletion()
                 }
@@ -452,6 +512,23 @@ class NomadTaskHandler extends TaskHandler implements FusionAwareTask {
         return state
     }
 
+    /**
+     * True when {@code .exitcode} exists and holds a parseable status.
+     *
+     * <p>Deliberately a read, not an existence check: on an object-store work
+     * dir the object can be visible while still empty, and an empty exit file
+     * carries no more information than a missing one.</p>
+     */
+    protected boolean isExitFileReadable() {
+        try {
+            return exitFile?.text?.trim()
+        }
+        catch (Exception e) {
+            log.trace "[NOMAD] `.exitcode` not readable yet for task: `$task.name` | ${e.message}"
+            return false
+        }
+    }
+
     protected int defineExitCode() {
         try {
             def text = exitFile?.text?.trim()
@@ -463,6 +540,23 @@ class NomadTaskHandler extends TaskHandler implements FusionAwareTask {
             log.debug "[NOMAD] Cannot read exit status from file for task: `$task.name` | ${e.message}"
         }
 
+        // Fallback: the allocation's own event exit code.
+        //
+        // This exists for containers that die BEFORE the task wrapper can write
+        // `.exitcode` (image-pull failures, OOM kills, exec errors) — cases the
+        // event code describes accurately, and always with a NON-ZERO status.
+        //
+        // A ZERO event code is a different thing entirely and must not be used.
+        // It reports that the *container process* exited cleanly, which says
+        // nothing about whether the task wrapper finished its bookkeeping. When
+        // `.exitcode` is unreadable the wrapper demonstrably did NOT — so
+        // returning 0 here manufactures a success out of an incomplete task,
+        // and Nextflow goes on to report `Missing output file(s)` against a task
+        // carrying exit status 0. Falling through to Integer.MAX_VALUE instead
+        // marks the outcome unknown, which fails the task honestly and lets the
+        // configured errorStrategy retry it. This mirrors Nextflow core, which
+        // returns Integer.MAX_VALUE rather than guessing when the exit file
+        // never appears (GridTaskHandler).
         try {
             if (state) {
                 List events = readListProperty(state, 'events')
@@ -470,7 +564,12 @@ class NomadTaskHandler extends TaskHandler implements FusionAwareTask {
                     for (Object event : events) {
                         def exitCode = readStringProperty(event, 'exitCode')
                         if (exitCode != null && exitCode.isInteger()) {
-                            return exitCode as Integer
+                            final int code = exitCode as Integer
+                            if( code == 0 ) {
+                                log.debug "[NOMAD] ignoring allocation event exitCode=0 for task `$task.name`: `.exitcode` is unreadable, so the task wrapper did not complete"
+                                continue
+                            }
+                            return code
                         }
                     }
                 }

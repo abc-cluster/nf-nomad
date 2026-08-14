@@ -686,6 +686,120 @@ class NomadTaskHandlerSpec extends Specification{
         exitStatus == 143
     }
 
+    // ── exit-file visibility race (object-store work dirs) ────────────────
+    // Nomad reporting the allocation terminal and `.exitcode` being READABLE are
+    // two different events. On a Fusion / S3-backed work dir the file is uploaded
+    // asynchronously, so the alloc regularly goes terminal a moment before the
+    // object exists. Finalizing on that first poll used to fall back to the
+    // allocation's own event exitCode — which is 0 for a container that ran fine —
+    // producing a task with exit status 0 whose outputs are not there yet, i.e.
+    // `Missing output file(s) ... expected by process X`.
+    // Source: brainstorms/nf-nomad/2026-08-14-e2-mode-equivalence-and-the-missing-output-signature.md
+
+    void "does not treat an allocation event exitCode of 0 as success when .exitcode is unreadable"() {
+        given: 'a work dir with no readable .exitcode, and an alloc whose container exited 0'
+        def task = Mock(TaskRun) {
+            getWorkDir() >> Path.of('.')
+            getConfig() >> [tag: null]
+            getProcessor() >> Mock(TaskProcessor)
+            getName() >> 'exitcode-not-yet-visible'
+        }
+        def handler = new NomadTaskHandler(task, configWithCleanup(NomadJobOpts.CLEANUP_NEVER, false), Mock(NomadService))
+        setPrivateField(handler, 'state', new TaskState(
+            state: 'dead',
+            events: [[type: 'Terminated', exitCode: 0, displayMessage: 'Exited normally']]))
+
+        when:
+        int exitStatus = handler.defineExitCode()
+
+        then: 'the outcome is UNKNOWN, not success — the wrapper never wrote .exitcode'
+        exitStatus == Integer.MAX_VALUE
+    }
+
+    void "still uses a non-zero allocation event exitCode when .exitcode is unreadable"() {
+        given: 'a container that died before the wrapper could write .exitcode'
+        def task = Mock(TaskRun) {
+            getWorkDir() >> Path.of('.')
+            getConfig() >> [tag: null]
+            getProcessor() >> Mock(TaskProcessor)
+            getName() >> 'image-pull-failure'
+        }
+        def handler = new NomadTaskHandler(task, configWithCleanup(NomadJobOpts.CLEANUP_NEVER, false), Mock(NomadService))
+        setPrivateField(handler, 'state', new TaskState(
+            state: 'dead',
+            events: [[type: 'Terminated', exitCode: 127, displayMessage: 'executable file not found']]))
+
+        when:
+        int exitStatus = handler.defineExitCode()
+
+        then: 'a non-zero event code describes a real failure and is preserved'
+        exitStatus == 127
+    }
+
+    void "keeps polling instead of finalizing while .exitcode is not yet readable"() {
+        given: 'a non-SPI task whose alloc is terminal and not failed, with no .exitcode present'
+        def task = Mock(TaskRun) {
+            getName() >> 'awaiting-exitcode'
+            getWorkDir() >> Path.of('.')
+            getConfig() >> [tag: null]
+            getProcessor() >> Mock(TaskProcessor) {
+                getExecutor() >> Mock(Executor) { isFusionEnabled() >> true }
+            }
+        }
+        def service = Mock(NomadService) {
+            isPlacementFailure('job-awaiting', _ as Long) >> false
+            getTaskState('job-awaiting') >> new TaskState(state: 'complete', failed: false,
+                events: [[type: 'Terminated', exitCode: 0, displayMessage: 'Exited normally']])
+        }
+        def handler = new NomadTaskHandler(task, configWithCleanup(NomadJobOpts.CLEANUP_NEVER, false), service)
+        setPrivateField(handler, 'jobName', 'job-awaiting')
+        setPrivateField(handler, 'status', TaskStatus.SUBMITTED)
+
+        when:
+        def completed = handler.checkIfCompleted()
+
+        then: 'the task is NOT finalized over a work dir that is still propagating'
+        !completed
+
+        and: 'the wait window has been opened'
+        getPrivateField(handler, 'terminalWithoutExitFileMillis') != 0L
+    }
+
+    void "finalizes as unknown once the exit-file grace period expires"() {
+        given: 'the same task, but the grace window opened long ago'
+        Integer assignedExit = null
+        Throwable assignedError = null
+        def task = Mock(TaskRun) {
+            getName() >> 'exitcode-never-arrived'
+            getWorkDir() >> Path.of('.')
+            getConfig() >> [tag: null]
+            getProcessor() >> Mock(TaskProcessor) {
+                getExecutor() >> Mock(Executor) { isFusionEnabled() >> true }
+            }
+            setExitStatus(_ as Integer) >> { Integer v -> assignedExit = v }
+            getExitStatus() >> { assignedExit }
+            setError(_ as Throwable) >> { Throwable v -> assignedError = v }
+            getError() >> { assignedError }
+        }
+        def service = Mock(NomadService) {
+            isPlacementFailure('job-expired', _ as Long) >> false
+            getTaskState('job-expired') >> new TaskState(state: 'complete', failed: false,
+                events: [[type: 'Terminated', exitCode: 0, displayMessage: 'Exited normally']])
+        }
+        def handler = new NomadTaskHandler(task, configWithCleanup(NomadJobOpts.CLEANUP_NEVER, false), service)
+        setPrivateField(handler, 'jobName', 'job-expired')
+        setPrivateField(handler, 'status', TaskStatus.SUBMITTED)
+        setPrivateField(handler, 'terminalWithoutExitFileMillis',
+            System.currentTimeMillis() - (NomadTaskHandler.EXIT_FILE_GRACE_MILLIS + 1_000L))
+
+        when:
+        def completed = handler.checkIfCompleted()
+
+        then: 'it completes, but as UNKNOWN rather than a manufactured success'
+        completed
+        assignedExit == Integer.MAX_VALUE
+    }
+
     private static class TestNomadTaskHandler extends NomadTaskHandler {
 
         TestNomadTaskHandler(TaskRun task, NomadConfig config, NomadService service) {

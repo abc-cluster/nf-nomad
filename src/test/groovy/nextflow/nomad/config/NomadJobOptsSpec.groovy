@@ -1,6 +1,7 @@
 /*
  * Copyright 2023-, Stellenbosch University, South Africa
  * Copyright 2024, Evaluacion y Desarrollo de Negocios, Spain
+ * Copyright 2026-, Incremental Steps Software Solutions OÜ
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -33,8 +34,9 @@ class NomadJobOptsSpec extends Specification {
 
         expect:
         nomadJobOpts.rescheduleAttempts == 1
-        nomadJobOpts.restartAttempts == 1
+        nomadJobOpts.restartAttempts == 0
         nomadJobOpts.dockerVolume == null
+        nomadJobOpts.driver == "docker"
         nomadJobOpts.cpuMode == NomadJobOpts.CPU_MODE_CORES
         nomadJobOpts.acceleratorAutoDevice == true
         nomadJobOpts.acceleratorDeviceName == 'nvidia/gpu'
@@ -261,6 +263,54 @@ class NomadJobOptsSpec extends Specification {
         nomadJobOpts1.placementFailureTimeout.millis == 20_000L
         nomadJobOpts2.placementFailureTimeout.millis == 300_000L
         nomadJobOpts3.placementFailureTimeout.millis == 3_600_000L
+    }
+
+    def "test driver defaults to docker"() {
+        expect:
+        new NomadJobOpts([:]).driver == "docker"
+    }
+
+    def "test driver can be set to pbs"() {
+        expect:
+        new NomadJobOpts([driver: 'pbs']).driver == "pbs"
+    }
+
+    def "test driver can be set to slurm"() {
+        expect:
+        new NomadJobOpts([driver: 'slurm']).driver == "slurm"
+    }
+
+    def "test nodePool is null by default"() {
+        expect:
+        new NomadJobOpts([:]).nodePool == null
+    }
+
+    def "test nodePool can be set from config"() {
+        expect:
+        new NomadJobOpts([nodePool: 'highmem']).nodePool == 'highmem'
+    }
+
+    def "test nodePool can be set from environment variable"() {
+        given:
+        def env = ['NOMAD_NODE_POOL': 'gpu-nodes']
+        def nomadJobOpts = new NomadJobOpts([:], env)
+
+        expect:
+        nomadJobOpts.nodePool == 'gpu-nodes'
+    }
+
+    def "test nodePool config value takes precedence over environment variable"() {
+        given:
+        def env = ['NOMAD_NODE_POOL': 'env-pool']
+        def nomadJobOpts = new NomadJobOpts([nodePool: 'config-pool'], env)
+
+        expect:
+        nomadJobOpts.nodePool == 'config-pool'
+    }
+
+    def "test nodePool trims whitespace"() {
+        expect:
+        new NomadJobOpts([nodePool: '  highmem  ']).nodePool == 'highmem'
     }
 
 }

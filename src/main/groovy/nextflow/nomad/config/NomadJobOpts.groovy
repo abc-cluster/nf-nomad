@@ -1,6 +1,7 @@
 /*
  * Copyright 2023-, Stellenbosch University, South Africa
  * Copyright 2024, Evaluacion y Desarrollo de Negocios, Spain
+ * Copyright 2026-, Incremental Steps Software Solutions OÜ
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -49,7 +50,43 @@ class NomadJobOpts{
     String region
     String namespace
     String dockerVolume
+    /**
+     * Nomad task driver used for the per-process child task.
+     * Defaults to 'docker' (preserves existing behaviour). Set to
+     * 'containerd-driver' (or any other registered driver) to run on
+     * nodes that don't have docker — e.g. aither, which only has
+     * nomad-driver-containerd registered. Reads from
+     * `nomad.jobs.taskDriver` in nextflow.config or NF_NOMAD_TASK_DRIVER env.
+     */
+    String taskDriver
     Map<String, String> meta
+    /**
+     * Names of head-task environment variables whose values are mirrored
+     * onto every spawned child task — both as Job.Meta entries (lowercased
+     * key) and as task env. Lets an enclosing harness inject correlation
+     * fields (user / workspace / pipeline) without nf-nomad having to know
+     * which fields exist. Defaults to empty (legacy behaviour).
+     *
+     * Configure as: {@code nomad.jobs.identityEnvPassthrough = ['MY_VAR_A', 'MY_VAR_B']}
+     * or via NF_NOMAD_IDENTITY_ENV_PASSTHROUGH=COMMA,SEPARATED.
+     */
+    List<String> identityEnvPassthrough
+    /**
+     * Names of head-task environment variables that must flow to every
+     * spawned child task as **task env only** — never recorded as job meta.
+     * Use this for SECRETS (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+     * registry credentials, ...) that the worker needs at runtime but
+     * must never leak through `nomad job inspect` / alloc inspection /
+     * audit logs.
+     *
+     * Distinct from {@link #identityEnvPassthrough}, which intentionally
+     * mirrors the env value into Job.Meta as well (for identity
+     * correlation — user, workspace, pipeline, ...). Default empty.
+     *
+     * Configure as: {@code nomad.jobs.secretEnvPassthrough = ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY']}
+     * or via NF_NOMAD_SECRET_ENV_PASSTHROUGH=COMMA,SEPARATED.
+     */
+    List<String> secretEnvPassthrough
     Duration shutdownDelay
     Map<String, Object> restartPolicy
     Map<String, Object> reschedulePolicy
@@ -62,13 +99,17 @@ class NomadJobOpts{
     Integer rescheduleAttempts
     Integer restartAttempts
     Boolean privileged
+    String networkMode
     String cpuMode
+    String nodePool
     Boolean acceleratorAutoDevice
     String acceleratorDeviceName
     Boolean failOnPlacementFailure
     Duration placementFailureTimeout
 
     NomadSecretOpts secretOpts
+
+    String driver
 
     NomadJobOpts(Map nomadJobOpts, Map<String,String> env=null){
         assert nomadJobOpts!=null
@@ -77,6 +118,8 @@ class NomadJobOpts{
         if( env ) {
             sysEnv.putAll(env)
         }
+
+        driver = nomadJobOpts.driver?.toString() ?: "docker"
 
         deleteOnCompletion = nomadJobOpts.containsKey("deleteOnCompletion") ?
                 nomadJobOpts.deleteOnCompletion : true
@@ -97,19 +140,30 @@ class NomadJobOpts{
 
         region = sanitizeOptionalString(nomadJobOpts.region) ?: sanitizeOptionalString(sysEnv.get('NOMAD_REGION'))
         namespace = sanitizeOptionalString(nomadJobOpts.namespace) ?: sanitizeOptionalString(sysEnv.get('NOMAD_NAMESPACE'))
+        nodePool = sanitizeOptionalString(nomadJobOpts.nodePool) ?: sanitizeOptionalString(sysEnv.get('NOMAD_NODE_POOL'))
         meta = parseStringMap(nomadJobOpts.meta)
+        identityEnvPassthrough = parseStringList(
+                nomadJobOpts.get('identityEnvPassthrough'),
+                sysEnv.get('NF_NOMAD_IDENTITY_ENV_PASSTHROUGH'))
+        secretEnvPassthrough = parseStringList(
+                nomadJobOpts.get('secretEnvPassthrough'),
+                sysEnv.get('NF_NOMAD_SECRET_ENV_PASSTHROUGH'))
         shutdownDelay = parseOptionalDuration(nomadJobOpts.shutdownDelay)
 
         Map<String, Object> failures = nomadJobOpts.failures instanceof Map ? (nomadJobOpts.failures as Map<String, Object>) : Collections.emptyMap()
         restartPolicy = failures.restart instanceof Map ? (failures.restart as Map<String, Object>) : Collections.emptyMap()
         reschedulePolicy = failures.reschedule instanceof Map ? (failures.reschedule as Map<String, Object>) : Collections.emptyMap()
 
-        //NOTE: Default to a single attempt per nomad job definition
+        //NOTE: Default reschedule to a single attempt per nomad job definition.
+        // Restart defaults to 0: an in-place Nomad restart reuses the task work dir
+        // (same alloc), breaking `bash -C` noclobber redirects and idempotent
+        // re-execution. Nextflow owns retries (fresh task-hash dir via errorStrategy).
         rescheduleAttempts = nomadJobOpts.rescheduleAttempts as Integer ?: 1
-        restartAttempts = nomadJobOpts.restartAttempts as Integer ?: 1
+        restartAttempts = nomadJobOpts.restartAttempts as Integer ?: 0
         privileged = nomadJobOpts.containsKey("privileged")
                 ? Boolean.valueOf(nomadJobOpts.privileged.toString())
                 : true
+        networkMode = nomadJobOpts.containsKey("networkMode") ? nomadJobOpts.get("networkMode") : "bridge"
         cpuMode = parseCpuMode(nomadJobOpts.get('cpuMode') ?: sysEnv.get('NF_NOMAD_CPU_MODE'))
         acceleratorAutoDevice = nomadJobOpts.containsKey('acceleratorAutoDevice')
                 ? Boolean.valueOf(nomadJobOpts.get('acceleratorAutoDevice')?.toString())
@@ -141,6 +195,10 @@ class NomadJobOpts{
             log.info "dockerVolume config will be deprecated, use volume type:'docker' name:'name' instead"
         }
 
+        taskDriver = sanitizeOptionalString(nomadJobOpts.get('taskDriver'))
+                ?: sanitizeOptionalString(sysEnv.get('NF_NOMAD_TASK_DRIVER'))
+                ?: 'docker'
+
         this.volumeSpec = parseVolumes(nomadJobOpts)
         this.affinitySpec = parseAffinity(nomadJobOpts)
         this.constraintSpec = parseConstraint(nomadJobOpts)
@@ -151,25 +209,34 @@ class NomadJobOpts{
 
     JobVolume[] parseVolumes(Map nomadJobOpts){
         List<JobVolume> ret = []
-        if( nomadJobOpts.volume && nomadJobOpts.volume instanceof Closure){
+        if( nomadJobOpts.volume ){
             def volumeSpec = new JobVolume()
-            def closure = (nomadJobOpts.volume as Closure)
-            def clone = closure.rehydrate(volumeSpec, closure.owner, closure.thisObject)
-            clone.resolveStrategy = Closure.DELEGATE_FIRST
-            clone()
-            volumeSpec.workDir(true)
+            if( nomadJobOpts.volume instanceof Closure) {
+                def closure = (nomadJobOpts.volume as Closure)
+                def clone = closure.rehydrate(volumeSpec, closure.owner, closure.thisObject)
+                clone.resolveStrategy = Closure.DELEGATE_FIRST
+                clone()
+                volumeSpec.workDir(true)
+            }
+            if( nomadJobOpts.volume instanceof Map) {
+                volumeSpec = JobVolume.fromMap(nomadJobOpts.volume as Map)
+            }
             ret.add volumeSpec
         }
 
         if( nomadJobOpts.volumes && nomadJobOpts.volumes instanceof List){
-            nomadJobOpts.volumes.each{ closure ->
-                if( closure instanceof Closure){
-                    def volumeSpec = new JobVolume()
+            nomadJobOpts.volumes.each{ spec ->
+                def volumeSpec = new JobVolume()
+                if( spec instanceof Closure){
+                    def closure = spec as Closure
                     def clone = closure.rehydrate(volumeSpec, closure.owner, closure.thisObject)
                     clone.resolveStrategy = Closure.DELEGATE_FIRST
                     clone()
-                    ret.add volumeSpec
                 }
+                if( spec instanceof Map){
+                    volumeSpec = JobVolume.fromMap(spec as Map)
+                }
+                ret.add volumeSpec
             }
         }
 
@@ -217,17 +284,27 @@ class NomadJobOpts{
     }
 
     JobConstraints parseConstraints(Map nomadJobOpts){
-        if (nomadJobOpts.constraints && nomadJobOpts.constraints instanceof Closure) {
+        def value = nomadJobOpts.constraints
+        if( !value ) return null
+        // Closure shape: written as `constraints { node { ... } }` AND assigned
+        // via property-assignment (`= { ... }`) — Nextflow preserves it as a Closure.
+        if( value instanceof Closure ) {
             def constraintsSpec = new JobConstraints()
-            def closure = (nomadJobOpts.constraints as Closure)
+            def closure = (value as Closure)
             def clone = closure.rehydrate(constraintsSpec, closure.owner, closure.thisObject)
             clone.resolveStrategy = Closure.DELEGATE_FIRST
             clone()
             constraintsSpec.validate()
-            constraintsSpec
-        }else{
-            null
+            return constraintsSpec
         }
+        // Map shape: produced by Nextflow's config-file parser when the user writes
+        // `constraints { node { unique = [name: 'host'] } }` as a block (not `=` form).
+        // Without this branch the constraint is silently dropped.
+        if( value instanceof Map ) {
+            return JobConstraints.fromMap(value as Map)
+        }
+        log.warn "Ignoring nomad.jobs.constraints: expected a closure or map, got ${value.getClass().name}"
+        return null
     }
 
     NomadSecretOpts parseSecrets(Map nomadJobOpts){
@@ -254,6 +331,23 @@ class NomadJobOpts{
     private static String sanitizeOptionalString(Object value) {
         final str = value?.toString()?.trim()
         str ? str : null
+    }
+
+    /**
+     * Parse a list-of-strings config value. Accepts either a {@link List}
+     * (config form) or a comma-separated {@link String} (env-var form).
+     * Whitespace trimmed; empty entries dropped; duplicates preserved.
+     */
+    private static List<String> parseStringList(Object configValue, Object envValue) {
+        Object raw = configValue ?: envValue
+        if( raw == null ) return Collections.<String>emptyList()
+        List<String> items
+        if( raw instanceof List ) {
+            items = ((List)raw).collect { it?.toString()?.trim() }
+        } else {
+            items = raw.toString().split(',').collect { it?.trim() }
+        }
+        return items.findAll { it } as List<String>
     }
 
     private static Map<String, String> parseStringMap(Object value) {

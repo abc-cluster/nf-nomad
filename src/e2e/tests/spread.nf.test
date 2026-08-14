@@ -2,7 +2,7 @@ nextflow_workflow {
 
     name "Test Spread"
     script "workflows/hello.nf"
-    config "tests/nextflow.config"
+    config "workflows/nextflow.config"
     workflow "MAIN"
 
     test("Should run without failures") {

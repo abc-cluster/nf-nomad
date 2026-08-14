@@ -13,6 +13,7 @@ class NomadTaskOptionsResolver {
     public static final String SECRETS = "secrets"
     public static final String SECRETS_PATH = "secretsPath"
     public static final String SPREAD = "spread"
+    public static final String DRIVER = "driver"
     public static final String PRIORITY = "priority"
     public static final String RESOURCES = "resources"
     public static final String NAMESPACE = "namespace"
@@ -23,13 +24,17 @@ class NomadTaskOptionsResolver {
     public static final String SHUTDOWN_DELAY = "shutdownDelay"
     public static final String AFFINITY = "affinity"
     public static final String VOLUMES = "volumes"
+    public static final String NODE_POOL = "nodePool"
     public static final String CPU = "cpu"
     public static final String CORES = "cores"
     private static final Set<String> SUPPORTED_RESOURCE_OPTIONS = ["memoryMax", "device", CPU, CORES] as Set<String>
     private static final Set<String> SUPPORTED_AFFINITY_OPTIONS = ["attribute", "operator", "value", "weight"] as Set<String>
     private static final Set<String> SUPPORTED_VOLUME_OPTIONS = ["type", "name", "path", "workDir", "readOnly"] as Set<String>
 
+    private static final Set<String> SUPPORTED_DRIVER_VALUES = ["docker", "podman", "pbs", "slurm", "raw_exec", "exec"] as Set<String>
+
     private static final Set<String> SUPPORTED_OPTIONS = [
+            DRIVER,
             DATACENTERS,
             CONSTRAINTS,
             SECRETS,
@@ -38,6 +43,7 @@ class NomadTaskOptionsResolver {
             PRIORITY,
             RESOURCES,
             NAMESPACE,
+            NODE_POOL,
             META,
             FAILURES,
             SHUTDOWN_DELAY,
@@ -53,6 +59,7 @@ class NomadTaskOptionsResolver {
             }
         }
 
+        driver(task)
         datacenters(task)
         constraints(task)
         secrets(task)
@@ -61,6 +68,7 @@ class NomadTaskOptionsResolver {
         priority(task)
         resources(task)
         namespace(task)
+        nodePool(task)
         meta(task)
         restart(task)
         reschedule(task)
@@ -89,19 +97,49 @@ class NomadTaskOptionsResolver {
         return task?.processor?.config?.get(legacyDirective)
     }
 
+    static String driver(TaskRun task) {
+        Map options = getNomadOptions(task)
+        if( !options.containsKey(DRIVER) ) {
+            return null
+        }
+        def value = options.get(DRIVER)
+        if( value == null ) {
+            return null
+        }
+        String driver = value.toString().trim()
+        if( !driver ) {
+            return null
+        }
+        if( !SUPPORTED_DRIVER_VALUES.contains(driver) ) {
+            invalidOption(task, "${TaskDirectives.NOMAD_OPTIONS}.${DRIVER}", driver,
+                    "is not a supported driver; supported values: ${SUPPORTED_DRIVER_VALUES.sort().join(', ')}")
+        }
+        return driver
+    }
+
     static Object datacenters(TaskRun task) {
         return getOption(task, DATACENTERS, TaskDirectives.DATACENTERS)
     }
 
-    static Closure constraints(TaskRun task) {
+    /**
+     * Returns the per-process {@code constraints} directive value. Either a
+     * Closure (DSL form: {@code constraints {{ ... }}} or
+     * {@code constraints = {{ ... }}}) or a Map (the shape produced by
+     * Nextflow's config-file parser when users write a block-form value
+     * inside a {@code process {{ ... }}} scope).
+     *
+     * Returning {@code Object} keeps the call site type-aware so each shape
+     * is handled correctly without an artificial Map-to-Closure conversion.
+     */
+    static Object constraints(TaskRun task) {
         def value = getOption(task, CONSTRAINTS, TaskDirectives.CONSTRAINTS)
         if( value == null ) {
             return null
         }
-        if( value instanceof Closure ) {
-            return (Closure)value
+        if( value instanceof Closure || value instanceof Map ) {
+            return value
         }
-        invalidOption(task, "${TaskDirectives.NOMAD_OPTIONS}.${CONSTRAINTS}", value, "must be a closure")
+        invalidOption(task, "${TaskDirectives.NOMAD_OPTIONS}.${CONSTRAINTS}", value, "must be a closure or map")
         return null
     }
 
@@ -154,6 +192,10 @@ class NomadTaskOptionsResolver {
     }
     static Object namespace(TaskRun task) {
         return getNomadOptions(task).get(NAMESPACE)
+    }
+
+    static Object nodePool(TaskRun task) {
+        return getNomadOptions(task).get(NODE_POOL)
     }
 
     static Map meta(TaskRun task) {

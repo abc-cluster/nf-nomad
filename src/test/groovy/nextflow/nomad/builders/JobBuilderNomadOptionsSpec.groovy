@@ -64,6 +64,49 @@ class JobBuilderNomadOptionsSpec extends Specification {
         taskDef.constraints[0].getRtarget() == 'linux'
     }
 
+    void "constraints should accept a Map directive (config-file shape)"() {
+        // Reproduces the shape that Nextflow's config-file parser produces
+        // for `process { constraints { node { unique = [name: 'host'] } } }`.
+        // Previously this raised "must be a closure"; now it should be parsed
+        // identically to the Closure form.
+        given:
+        Map mapConstraints = [node: [unique: [name: 'pinned-host']]]
+        def task = taskWithConfig([
+                (TaskDirectives.CONSTRAINTS): mapConstraints
+        ])
+        def taskDef = new Task()
+
+        when:
+        JobBuilder.constraints(task, taskDef, Stub(NomadJobOpts))
+
+        then:
+        taskDef.constraints.size() == 1
+        taskDef.constraints[0].getLtarget() == '${node.unique.name}'
+        taskDef.constraints[0].getRtarget() == 'pinned-host'
+    }
+
+    void "constraints raw(key, op, value) renders an arbitrary operator (not just '=')"() {
+        // The map/shorthand closure form — node { class = 'x' } — hardcodes the
+        // '=' operator. The raw(...) form is the only way to express any other
+        // operator (!=, >, <, regexp, ...). Guard that the operator is passed
+        // through to the rendered Nomad constraint verbatim.
+        given:
+        Closure rawConstraint = { node { raw('class', '!=', 'spot') } }
+        def task = taskWithConfig([
+                (TaskDirectives.NOMAD_OPTIONS): [constraints: rawConstraint]
+        ])
+        def taskDef = new Task()
+
+        when:
+        JobBuilder.constraints(task, taskDef, Stub(NomadJobOpts))
+
+        then:
+        taskDef.constraints.size() == 1
+        taskDef.constraints[0].getLtarget() == '${node.class}'
+        taskDef.constraints[0].getOperand() == '!='
+        taskDef.constraints[0].getRtarget() == 'spot'
+    }
+
     void "secrets should prefer nomadOptions secrets list"() {
         given:
         def task = taskWithConfig([
@@ -435,6 +478,83 @@ class JobBuilderNomadOptionsSpec extends Specification {
         policy.getInterval() == 60000
         policy.getMaxDelay() == 120000
         policy.getUnlimited() == true
+    }
+
+    void "resolveRestartPolicy should default to zero attempts so Nextflow owns retries"() {
+        given: 'a task with no restart config and jobOpts carrying the default restartAttempts'
+        def task = taskWithConfig([:])
+        def jobOpts = Stub(NomadJobOpts) {
+            getRestartAttempts() >> 0
+            getRestartPolicy() >> [:]
+        }
+
+        when:
+        def policy = JobBuilder.resolveRestartPolicy(task, jobOpts)
+
+        then: 'no in-place Nomad restart -- avoids reusing the work dir and breaking noclobber redirects'
+        policy.getAttempts() == 0
+    }
+
+    void "resolveRestartPolicy should honour an explicit restartAttempts override over the default"() {
+        given:
+        def task = taskWithConfig([:])
+        def jobOpts = Stub(NomadJobOpts) {
+            getRestartAttempts() >> 2
+            getRestartPolicy() >> [:]
+        }
+
+        when:
+        def policy = JobBuilder.resolveRestartPolicy(task, jobOpts)
+
+        then: 'the explicit value wins -- the 0 default never clobbers a configured value'
+        policy.getAttempts() == 2
+    }
+
+    void "resolveRestartPolicy should honour an explicit failures.restart.attempts map over the default"() {
+        given:
+        def task = taskWithConfig([:])
+        def jobOpts = Stub(NomadJobOpts) {
+            getRestartAttempts() >> 0
+            getRestartPolicy() >> [attempts: 3]
+        }
+
+        when:
+        def policy = JobBuilder.resolveRestartPolicy(task, jobOpts)
+
+        then:
+        policy.getAttempts() == 3
+    }
+
+    void "resolveRestartPolicy should honour a per-task restart override over the default"() {
+        given:
+        def task = taskWithConfig([
+                (TaskDirectives.NOMAD_OPTIONS): [failures: [restart: [attempts: 4]]]
+        ])
+        def jobOpts = Stub(NomadJobOpts) {
+            getRestartAttempts() >> 0
+            getRestartPolicy() >> [:]
+        }
+
+        when:
+        def policy = JobBuilder.resolveRestartPolicy(task, jobOpts)
+
+        then:
+        policy.getAttempts() == 4
+    }
+
+    void "resolveReschedulePolicy should keep its default of one attempt"() {
+        given: 'a task with no reschedule config -- guards against accidentally moving the reschedule default'
+        def task = taskWithConfig([:])
+        def jobOpts = Stub(NomadJobOpts) {
+            getRescheduleAttempts() >> 1
+            getReschedulePolicy() >> [:]
+        }
+
+        when:
+        def policy = JobBuilder.resolveReschedulePolicy(task, jobOpts)
+
+        then: 'a reschedule is a new allocation with a fresh dir, so it does not hit the noclobber bug'
+        policy.getAttempts() == 1
     }
 
     void "resolveShutdownDelayMillis should prefer process nomadOptions over global setting"() {

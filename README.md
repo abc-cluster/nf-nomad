@@ -1,18 +1,40 @@
 # nf-nomad plugin
 
+# Summary 
+
 This plugin implements a Nextflow executor for [Hashicorp Nomad](https://www.nomadproject.io).
 
 
 # Maintainers
 
-Please note that this is a **community contributed** plugin and is a collaboration between 
+Please note that this is a **community contributed** plugin and is a collaboration between
 
-1. Abhinav Sharma (@abhi18av) as part of his PhD work at the Stellenbosch University and Jorge Aguilera (@jagedn) as a contributor from  Evaluacion y desarrollo de negocios, Spain. 
+1. Abhinav Sharma (@abhi18av) as part of his PhD work at the Stellenbosch University and Jorge Aguilera (@jagedn) as a contributor from  Evaluacion y desarrollo de negocios, Spain.
 2. Tomas (@tomiles) and his team from Center For Medical Genetics Ghent, Belgium.
 
 The contribution roles during the development of initial plugin and testing along with the long term commitments have been discussed in [development and infrastructure group](https://github.com/nextflow-io/nf-nomad/issues/2#issue-1703543034).
 
 Feel free to reach out to us on the `#platform-nomad` channel on Slack for discussions and feedbacks.
+
+## Get Started
+
+To use this plugin in your Nextflow pipeline, add the following to your `nextflow.config` file:
+
+```groovy
+plugins {
+    id 'nf-nomad'
+}
+
+process {
+    executor = 'nomad'
+}
+
+nomad {
+    client {
+        address = 'http://your-nomad-server:4646'
+    }
+}
+```
 
 ## Plugin Assets
 
@@ -72,6 +94,43 @@ If you need a different endpoint, override explicitly:
 ./gradlew test -PtestEnv=local -PnomadAddr=http://<host>:4646
 ```
 
+## (EXPERIMENTAL) Distributed workdir via SPI 
+
+`nf-nomad` ships a `DistributedWorkdirProvider` SPI at
+`nextflow.nomad.executor.spi.*` for clusters without a shared filesystem
+between head node and workers. Provider plugins register via PF4J
+`@Extension`; `nf-nomad` discovers them at runtime through
+`Plugins.getExtensions(DistributedWorkdirProviderFactory.class)` and selects
+the first one whose `isEnabled(sessionConfig)` returns true. A
+`NoopDistributedWorkdirProvider` is the fallback for shared-FS clusters.
+
+Per-task lifecycle the provider owns:
+
+- **Copy strategy** — what gets staged in / out for a given `TaskRun`.
+- **Prepare** — operator-side setup before the Nomad job is submitted
+  (e.g. upload `.command.*` to remote storage).
+- **Submit command + env + lifecycle tasks** — what runs inside the Nomad
+  task container as the bootstrap script.
+- **`synchronizeCompletion`** — read the remote `.exitcode` marker once the
+  task ends; `NomadTaskHandler` reconciliation trusts `0` from this signal
+  over a Nomad alloc-state failure.
+
+Provider plugin:
+
+- **[nf-nomad-s5cmd](https://github.com/incsteps/nf-nomad-s5cmd)** —
+  S3-backed work-dir via `s5cmd`. Activate with
+  `nomad.s5cmd.enabled = true` + `nomad.s5cmd.workDir.enabled = true` +
+  `nomad.s5cmd.workDir.bucket = 's3://…'`.
+
+### Custom Nomad job naming
+
+If you wish to customize the Nomad
+job-id naming, set `NF_NOMAD_RUN_TAG` in the environment. nf-nomad's
+`NomadHelper.childJobName(sessionId, taskHash, processName)` builds
+`<runtag>-<8-char-taskhash>-<process>`. Without the env var, the 8-char
+prefix falls back to `take8(sessionId)` so baseline Nextflow runs keep
+working. 
+
 ## Runtime security default
 
 Nomad Docker jobs are **not privileged by default**.
@@ -114,22 +173,53 @@ process {
 }
 ```
 
-If both `nomadOptions.<key>` and a legacy directive are present for the same process, `nomadOptions.<key>` wins for that key.
-If `nomadOptions.resources.memoryMax` is not set, it defaults to the task `memory` value.
-Global `nomad.jobs.cpuMode` controls default CPU mapping (`cores` or `cpu`) when process-level `resources.cpu/cores` is not set.
-When `nomad.jobs.acceleratorAutoDevice=true` (default), Nextflow `accelerator` requests are translated into Nomad `resources.device` using `nomad.jobs.acceleratorDeviceName`.
-Global `nomad.jobs.cleanup` supports `always`, `never`, and `onSuccess` policies and supersedes `deleteOnCompletion` when set.
-When Nomad reports memory-limit/OOM task events, nf-nomad surfaces an explicit out-of-memory error message to reduce generic exit-code ambiguity.
-When `nomad.debug.json`/`nomad.debug.path` is enabled, Nomad metadata fields are persisted in dumped job JSON files: `nomad_job_id`, `nomad_alloc_id`, `nomad_node_id`, `nomad_node_name`, and `nomad_datacenter`.
-Task failure messages include Nomad inspection hints (job/allocation/node identifiers and allocation API URL when available).
-Global `nomad.client.pollInterval` controls task-state polling frequency (default `1s`) and can reduce Nomad API pressure for large workloads.
-Global `nomad.client.submitThrottle` enforces a minimum delay between Nomad job submissions (default `0s`) to smooth API load during large bursts.
-`nomad.client.retryConfig` and `nomad.client.submitThrottle` are complementary: retries/backoff handle failed requests, while submit throttling proactively spaces out new submissions.
-Process-level `nomadOptions.volumes` can add additional safe volume mounts without exposing arbitrary driver config.
-When global and process volume specs are merged, only one `workDir` volume is allowed and `readOnly` is preserved on generated task mounts.
-Process-level `nomadOptions.secretsPath` overrides `nomad.jobs.secrets.path` for that process only.
-Nomad task failures are reported as recoverable process errors so Nextflow `process.errorStrategy` / `maxRetries` remain authoritative.
-`nomad.debug.path` can be used to dump rendered Nomad job specs to a custom file path (relative paths resolve under task work directories).
+Some important considerations
+- **Two constraint scopes**: `nomad.jobs.constraints = { ... }` sets a global constraint applied to every task; `nomadOptions.constraints: { ... }` (inside a process selector) sets a per-process constraint that is _additive_ to the global one. The two scopes are independent — per-process constraints do not replace the global ones, they append to them.
+- **`nomadOptions.constraints` takes a Closure**: because `nomadOptions` is a Map literal (`= [...]`), the constraints value is always a Closure. The legacy `constraints` process directive (used outside `nomadOptions`) is deprecated and will be removed in the next release — migrate to `nomadOptions.constraints`.
+- **Constraint validation warnings**: the plugin validates constraint blocks before submission and logs a `WARN` for unknown keys, type mismatches, or blocks that produce no usable constraint. The job is still submitted so that misconfigured constraints surface as a Nomad scheduler placement error rather than being silently dropped.
+- **Exit code resolution**: the plugin reads the `.command.exit` file written by the task wrapper first. If that file is absent or empty, it falls back to the exit code reported in Nomad TaskState events. If both sources are unavailable, the task is marked failed with exit code `Integer.MAX_VALUE` to ensure the Nextflow error strategy handles it correctly rather than treating it as a success.
+- If both `nomadOptions.<key>` and a legacy directive are present for the same process, `nomadOptions.<key>` wins for that key.
+- If `nomadOptions.resources.memoryMax` is not set, it defaults to the task `memory` value.
+- Global `nomad.jobs.cpuMode` controls default CPU mapping (`cores` or `cpu`) when process-level `resources.cpu/cores` is not set.
+- When `nomad.jobs.acceleratorAutoDevice=true` (default), Nextflow `accelerator` requests are translated into Nomad `resources.device` using `nomad.jobs.acceleratorDeviceName`.
+- Global `nomad.jobs.cleanup` supports `always`, `never`, and `onSuccess` policies and supersedes `deleteOnCompletion` when set.
+- When Nomad reports memory-limit/OOM task events, nf-nomad surfaces an explicit out-of-memory error message to reduce generic exit-code ambiguity.
+- When `nomad.debug.json`/`nomad.debug.path` is enabled, Nomad metadata fields are persisted in dumped job JSON files: `nomad_job_id`, `nomad_alloc_id`, `nomad_node_id`, `nomad_node_name`, and `nomad_datacenter`.
+- Task failure messages include Nomad inspection hints (job/allocation/node identifiers and allocation API URL when available).
+- Global `nomad.client.pollInterval` controls task-state polling frequency (default `1s`) and can reduce Nomad API pressure for large workloads.
+- Global `nomad.client.submitThrottle` enforces a minimum delay between Nomad job submissions (default `0s`) to smooth API load during large bursts.
+- `nomad.client.retryConfig` and `nomad.client.submitThrottle` are complementary: retries/backoff handle failed requests, while submit throttling proactively spaces out new submissions.
+- Process-level `nomadOptions.volumes` can add additional safe volume mounts without exposing arbitrary driver config.
+- When global and process volume specs are merged, only one `workDir` volume is allowed and `readOnly` is preserved on generated task mounts.
+- Process-level `nomadOptions.secretsPath` overrides `nomad.jobs.secrets.path` for that process only.
+- Nomad task failures are reported as recoverable process errors so Nextflow `process.errorStrategy` / `maxRetries` remain authoritative.
+-`nomad.debug.path` can be used to dump rendered Nomad job specs to a custom file path (relative paths resolve under task work directories).
+
+## Examples
+
+The following example demonstrates how to configure a Nextflow pipeline to target a specific process to run on Nomad with customized datacenters and resource limits:
+
+```groovy
+// nextflow.config
+plugins {
+  id 'nf-nomad'
+}
+
+process {
+  executor = 'nomad'
+  
+  withName: runAlignment {
+    nomadOptions = [
+      datacenters: ['dc-analytics'],
+      priority: 'high',
+      resources: [
+        cores: 8,
+        memoryMax: '32 GB'
+      ]
+    ]
+  }
+}
+```
 
 ## Testing and debugging
 
@@ -164,9 +254,9 @@ To run and test the plugin in a development environment, configure a local Nextf
 Project uses `nf-test` to run end to end integration tests running "real" pipelines against a local nomad
 
 - compile and install a 99.99.99 version (`./gradlew clean installPlugin -Pversion=99.99.99)
-- open a terminal at `src/e2e/nomad` and execute `sudo ./start-nomad.sh` (this command will create a nomad server+client in the /tmp/nomad folder)
+- open a terminal at `docker` and execute `sudo ./start.sh` (this command will create a nomad server+client in a docker container)
 - follow terminal instructions to get the NOMAD_TOKEN (`source /mtp/nomad/nomad_temp/.env`)
-- run all tests (`nf-test test`)
+- open a terminal at 'src/e2e' and run all tests (`NXF_ASSETS=/tmp/nomad/nomad_temp/scratchdir/assets ./nf-test test`)
 
 
 
@@ -190,5 +280,10 @@ Follow these steps to package, upload and publish the plugin:
     Once the action is finished a new release is created and all related artifacts attached to it
 
 3. Create a pull request against [nextflow-io/plugins](https://github.com/nextflow-io/plugins/blob/main/plugins.json) to make the plugin accessible to Nextflow.
-    
+
     Use the `json` file created in previous steps
+
+
+## License
+
+This project is licensed under the Apache License 2.0 - see the LICENSE file for details.

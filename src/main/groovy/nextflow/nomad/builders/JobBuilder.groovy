@@ -1,6 +1,7 @@
 /*
  * Copyright 2023-, Stellenbosch University, South Africa
  * Copyright 2024-, Evaluacion y Desarrollo de Negocios, Spain
+ * Copyright 2026-, Incremental Steps Software Solutions OÜ
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,6 +24,7 @@ import io.nomadproject.client.model.Job
 import io.nomadproject.client.model.Spread
 import io.nomadproject.client.model.TaskGroup
 import io.nomadproject.client.model.Task
+import io.nomadproject.client.model.TaskLifecycle
 import io.nomadproject.client.model.ReschedulePolicy
 import io.nomadproject.client.model.RestartPolicy
 import io.nomadproject.client.model.Resources
@@ -31,6 +33,8 @@ import io.nomadproject.client.model.Template
 import io.nomadproject.client.model.VolumeMount
 import io.nomadproject.client.model.VolumeRequest
 import nextflow.nomad.config.NomadJobOpts
+import nextflow.nomad.executor.NomadExecutor
+import nextflow.nomad.executor.NomadLifecycleTaskSpec
 import nextflow.nomad.executor.NomadTaskOptionsResolver
 import nextflow.nomad.executor.TaskDirectives
 import nextflow.nomad.models.ConstraintsBuilder
@@ -118,6 +122,13 @@ class JobBuilder {
         return this
     }
 
+    JobBuilder withNodePool(String nodePool) {
+        if( nodePool ) {
+            job.nodePool(nodePool)
+        }
+        return this
+    }
+
     JobBuilder withTaskGroups(List<TaskGroup> taskGroups) {
         job.taskGroups = taskGroups
         return this
@@ -202,15 +213,20 @@ class JobBuilder {
         }
     }
 
-    static TaskGroup createTaskGroup(TaskRun taskRun, List<String> args, Map<String, String>env, NomadJobOpts jobOpts){
+    static TaskGroup createTaskGroup(TaskRun taskRun, List<String> args, Map<String, String>env, NomadJobOpts jobOpts, List<NomadLifecycleTaskSpec> lifecycleTasks = Collections.emptyList()){
         final ReschedulePolicy taskReschedulePolicy  = resolveReschedulePolicy(taskRun, jobOpts)
         final RestartPolicy taskRestartPolicy  = resolveRestartPolicy(taskRun, jobOpts)
         final List<JobVolume> volumeSpecs = resolveVolumeSpecs(taskRun, jobOpts)
+        final List<NomadLifecycleTaskSpec> extraTasks = lifecycleTasks ?: Collections.<NomadLifecycleTaskSpec>emptyList()
 
         def task = createTask(taskRun, args, env, jobOpts, volumeSpecs)
+        List<Task> groupTasks = [task]
+        extraTasks.each { NomadLifecycleTaskSpec spec ->
+            groupTasks.add(createLifecycleTask(spec))
+        }
         def taskGroup = new TaskGroup(
                 name: "nf-taskgroup",
-                tasks: [ task ],
+                tasks: groupTasks,
                 reschedulePolicy: taskReschedulePolicy,
                 restartPolicy: taskRestartPolicy
         )
@@ -240,29 +256,75 @@ class JobBuilder {
         return taskGroup
     }
 
+    static protected Task createLifecycleTask(NomadLifecycleTaskSpec spec) {
+        if( spec == null ) {
+            throw new IllegalArgumentException('Nomad lifecycle task spec cannot be null')
+        }
+        if( !spec.name ) {
+            throw new IllegalArgumentException('Nomad lifecycle task spec requires `name`')
+        }
+        if( !spec.hook ) {
+            throw new IllegalArgumentException("Nomad lifecycle task `${spec.name}` requires `hook`")
+        }
+        if( !spec.command || spec.command.isEmpty() ) {
+            throw new IllegalArgumentException("Nomad lifecycle task `${spec.name}` requires a non-empty command")
+        }
+
+        final Map<String, Object> config = [
+                command: spec.command.first(),
+                args   : spec.command.size() > 1 ? spec.command.tail() : Collections.emptyList()
+        ] as Map<String, Object>
+        if( spec.config ) {
+            config.putAll(spec.config)
+        }
+        final TaskLifecycle lifecycle = new TaskLifecycle()
+                .hook(spec.hook)
+                .sidecar(spec.sidecar)
+
+        // Build task meta from explicit meta + transfer manifest
+        Map<String, String> taskMeta = new LinkedHashMap<>()
+        if( spec.meta ) {
+            taskMeta.putAll(spec.meta)
+        }
+        if( spec.transferManifest ) {
+            taskMeta.put('nf.transferManifest', spec.transferManifest)
+        }
+
+        Task task = new Task(
+                name: spec.name,
+                driver: spec.driver ?: 'raw_exec',
+                config: config,
+                env: spec.env ?: Collections.<String,String>emptyMap(),
+                resources: new Resources()
+                        .CPU(spec.cpu ?: 200)
+                        .memoryMB(spec.memoryMb ?: 128),
+                lifecycle: lifecycle
+        )
+        if( taskMeta ) {
+            task.meta(taskMeta)
+        }
+        if( spec.user ) {
+            task.user(spec.user)
+        }
+        return task
+    }
+
     static Task createTask(TaskRun task, List<String> args, Map<String, String>env, NomadJobOpts jobOpts) {
         return createTask(task, args, env, jobOpts, resolveVolumeSpecs(task, jobOpts))
     }
 
     static Task createTask(TaskRun task, List<String> args, Map<String, String>env, NomadJobOpts jobOpts, List<JobVolume> volumeSpecs) {
-        final DRIVER = "docker"
-
-        final imageName = task.container
+        final driver = resolveDriver(task, jobOpts)
         final workingDir = task.workDir.toAbsolutePath().toString()
         final taskResources = getResources(task, jobOpts)
 
+        def taskConfig = buildTaskConfig(task, args, jobOpts)
 
         def taskDef = new Task(
                 name: "nf-task",
-                driver: DRIVER,
+                driver: driver,
                 resources: taskResources,
-                config: [
-                        image     : imageName,
-                        privileged: (jobOpts?.privileged != null ? jobOpts.privileged : true),
-                        work_dir  : workingDir,
-                        command   : args.first(),
-                        args      : args.tail(),
-                ] as Map<String, Object>,
+                config: taskConfig,
                 env: env,
         )
 
@@ -271,12 +333,121 @@ class JobBuilder {
             taskDef.shutdownDelay(shutdownDelay)
         }
 
-        volumes(task, taskDef, workingDir, jobOpts, volumeSpecs)
+        if( NomadExecutor.isTaskDriverContainerNative(driver) ) {
+            volumes(task, taskDef, workingDir, jobOpts, volumeSpecs)
+        }
         affinity(task, taskDef, jobOpts)
         constraint(task, taskDef, jobOpts)
         constraints(task, taskDef, jobOpts)
         secrets(task, taskDef, jobOpts)
         return taskDef
+    }
+
+    static Map buildTaskConfig(TaskRun task, List<String> args, NomadJobOpts jobOpts){
+        final driver = resolveDriver(task, jobOpts)
+        final workingDir = task.workDir.toAbsolutePath().toString()
+        final taskResources = getResources(task, jobOpts)
+
+        switch( driver.toLowerCase() ){
+            case 'docker' -> buildDockerConfig(task, args, jobOpts, workingDir)
+            case 'podman' -> buildPodmanConfig(task, args, jobOpts, workingDir)
+            case 'pbs' -> buildHpcConfig(task, args, workingDir, taskResources)
+            case 'slurm' -> buildHpcConfig(task, args, workingDir, taskResources)
+            default -> throw new RuntimeException("Unknow driver for task $task.name")
+        }
+    }
+
+    /**
+     * Resolve the Nomad driver for a task.
+     * Per-process nomadOptions.driver takes precedence over global nomad.jobs.driver.
+     */
+    static String resolveDriver(TaskRun task, NomadJobOpts jobOpts) {
+        final perProcess = NomadTaskOptionsResolver.driver(task)
+        return perProcess ?: jobOpts?.driver ?: "docker"
+    }
+
+    /**
+     * Build task config for container-native Nomad drivers (docker).
+     * These drivers manage the container lifecycle: image pull, volume mounts,
+     * container creation, and process execution.
+     */
+    private static Map<String, Object> buildDockerConfig(TaskRun task, List<String> args, NomadJobOpts jobOpts, String workingDir) {
+        return [
+                image     : task.container,
+                privileged: (jobOpts?.privileged != null ? jobOpts.privileged : true),
+                work_dir  : workingDir,
+                command   : args.first(),
+                args      : args.tail(),
+                network_mode: (jobOpts?.networkMode != null ? jobOpts.networkMode : "bridge")
+        ] as Map<String, Object>
+    }
+
+    /**
+     * Build task config for container-native Nomad drivers (podman).
+     * These drivers manage the container lifecycle: image pull, volume mounts,
+     * container creation, and process execution.
+     */
+    private static Map<String, Object> buildPodmanConfig(TaskRun task, List<String> args, NomadJobOpts jobOpts, String workingDir) {
+        return [
+                image       : task.container,
+                privileged  : (jobOpts?.privileged != null ? jobOpts.privileged : true),
+                working_dir : workingDir,
+                command     : args.first(),
+                args        : args.tail(),
+                network_mode: (jobOpts?.networkMode != null ? jobOpts.networkMode : "bridge")
+        ] as Map<String, Object>
+    }
+
+    /**
+     * Build task config for HPC drivers (pbs, slurm).
+     * Sources cpus and memory from the already-computed Nomad Resources object
+     * (which respects cpuMode, memoryMax, accelerators, and nomadOptions overrides).
+     * Other scheduling fields come from standard Nextflow process directives
+     * and executor config properties, matching abc-hpc-bridge's CommonTaskConfig.
+     */
+    private static Map<String, Object> buildHpcConfig(TaskRun task, List<String> args, String workingDir, Resources taskResources) {
+        final taskCfg = task.getConfig()
+
+        def config = [
+                command     : args.first(),
+                args        : args.tail(),
+                work_dir    : workingDir,
+                stdout_file : "${workingDir}/.command.log".toString(),
+                stderr_file : "${workingDir}/.command.log".toString(),
+        ] as Map<String, Object>
+
+        // queue → PBS queue or SLURM partition
+        if (taskCfg.queue) {
+            config.queue = taskCfg.queue.toString()
+        }
+
+        // time → walltime (HH:mm:ss)
+        if (taskCfg.getTime()) {
+            config.walltime = taskCfg.getTime().format('HH:mm:ss')
+        }
+
+        // cpus_per_task and memory sourced from Nomad Resources
+        // (already resolved via getResources with cpuMode, limits, and nomadOptions)
+        if (taskResources.cores) {
+            config.cpus_per_task = taskResources.cores
+        }
+        if (taskResources.memoryMB) {
+            config.memory = taskResources.memoryMB
+        }
+
+        // executor.account → account
+        final account = task.processor?.executor?.config?.getExecConfigProp('nomad', 'account', null) as String
+        if (account) {
+            config.account = account
+        }
+
+        // clusterOptions → extra_args
+        final clusterOpts = taskCfg.getClusterOptionsAsList()
+        if (clusterOpts) {
+            config.extra_args = clusterOpts
+        }
+
+        return config
     }
 
     static protected Task volumes(TaskRun task, Task taskDef, String workingDir, NomadJobOpts jobOpts, List<JobVolume> volumeSpecs){
@@ -443,10 +614,17 @@ class JobBuilder {
             constraints.addAll(list)
         }
 
-        Closure closure = NomadTaskOptionsResolver.constraints(task)
-        if( closure ) {
-            JobConstraints constraintsSpec = JobConstraints.parse(closure)
-            def list = ConstraintsBuilder.constraintsSpecToList(constraintsSpec)
+        // Per-process directive may be a Closure (DSL form) or a Map (config-file
+        // parser form). Both must produce equivalent JobConstraints specs.
+        def directive = NomadTaskOptionsResolver.constraints(task)
+        JobConstraints perTaskSpec = null
+        if( directive instanceof Closure ) {
+            perTaskSpec = JobConstraints.parse(directive as Closure)
+        } else if( directive instanceof Map ) {
+            perTaskSpec = JobConstraints.fromMap(directive as Map)
+        }
+        if( perTaskSpec ) {
+            def list = ConstraintsBuilder.constraintsSpecToList(perTaskSpec)
             constraints.addAll(list)
         }
 
@@ -595,7 +773,19 @@ class JobBuilder {
             effective.putAll(override)
         }
 
-        RestartPolicy policy = new RestartPolicy().attempts(parseInteger(effective.get("attempts"), jobOpts?.restartAttempts ?: 1))
+        // Default restart attempts is 0 (no in-place Nomad restart). A Nomad restart
+        // re-runs the failed attempt in the SAME allocation and SAME work dir, which
+        // still holds the previous attempt's partial outputs. With `bash -C` (noclobber,
+        // the nf-core default since 4.0) a `... 2> ${prefix}.log` redirect then fails
+        // with "cannot overwrite existing file", turning a transient first-attempt
+        // failure permanently fatal — and risks acting on stale partial outputs.
+        // Nextflow owns retries: `errorStrategy 'retry'` re-submits the task under a NEW
+        // task hash in a FRESH work dir, which is idempotent. So we default to 0 in-place
+        // restarts and let Nextflow retry cleanly. An explicit config value (per-task
+        // override, `failures.restart.attempts`, or `restartAttempts`) still wins.
+        // Reschedule is left at its default (a reschedule is a new allocation with a
+        // fresh dir, so it doesn't hit the noclobber bug — see resolveReschedulePolicy).
+        RestartPolicy policy = new RestartPolicy().attempts(parseInteger(effective.get("attempts"), jobOpts?.restartAttempts ?: 0))
         Long delay = parseDurationToMillis(effective.get("delay"))
         if( delay != null ) {
             policy.delay(delay)
